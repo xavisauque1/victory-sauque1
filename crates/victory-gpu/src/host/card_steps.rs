@@ -77,9 +77,10 @@ use crate::shadow::Shadow;
 pub(super) fn stage() -> u32 {
     static STAGE: OnceLock<u32> = OnceLock::new();
     *STAGE.get_or_init(|| match std::env::var("VICTORY_CARD_STEPS").ok().as_deref() {
+        Some("0") => 0,
         Some("1") => 1,
         Some("2") => 2,
-        _ => 0,
+        _ => if cfg!(test) { 0 } else { 2 },
     })
 }
 

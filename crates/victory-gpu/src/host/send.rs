@@ -118,9 +118,9 @@ unsafe impl Send for Memory {}
 /// What submissions that have run gave back.
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
-/// At most this much is kept (of the card's memory, with [`on_card`]).
+/// At most this much is kept (256 MiB).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    256 << 20
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -149,7 +149,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
-        None => host.upload_buffer(size)?,
+        None => host.upload_buffer_local(size)?,
     };
     name(&buffer, || "bytes a submission sends up".into());
     Some(Memory {

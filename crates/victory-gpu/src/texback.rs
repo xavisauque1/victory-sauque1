@@ -19,8 +19,10 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -66,12 +68,12 @@ struct Ticket {
     valid: AtomicBool,
 }
 
-static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
+static TICKETS: RwLock<Vec<Weak<Ticket>>> = RwLock::new(Vec::new());
 static TRACKING: AtomicBool = AtomicBool::new(false);
 
 fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
     let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true) });
-    let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tickets = TICKETS.write().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
     TRACKING.store(true, Ordering::Relaxed);
@@ -82,7 +84,7 @@ fn invalidate(matches: impl Fn(&Ticket) -> bool) {
     if !TRACKING.load(Ordering::Relaxed) {
         return;
     }
-    TICKETS.lock().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
+    TICKETS.write().unwrap_or_else(|e| e.into_inner()).retain(|weak| {
         let Some(ticket) = weak.upgrade() else { return false };
         if matches(&ticket) {
             ticket.valid.store(false, Ordering::Release);
@@ -126,7 +128,9 @@ impl Target {
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: ID3D12Resource,
+    buffer: Option<ID3D12Resource>,
+    buffer_size: u64,
+    device_key: usize,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -137,6 +141,14 @@ pub(crate) struct Back {
 impl Back {
     pub(crate) fn range(&self) -> (usize, usize) {
         (self.ticket.at, self.ticket.end)
+    }
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.buffer.take() {
+            crate::host::recycle_read_back_buffer(self.device_key, self.buffer_size, buffer);
+        }
     }
 }
 
@@ -177,7 +189,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = host.read_back_buffer(total)?;
+    let (buffer, buffer_size, device_key) = host.read_back_buffer_pooled(total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -194,15 +206,75 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
         // SAFETY: an open list; the texture is in the copy-source state.
         unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
     }
-    Some(Back { buffer, footprints, rows, mips, layout: target.layout, ticket: target.ticket })
+    Some(Back {
+        buffer: Some(buffer),
+        buffer_size,
+        device_key,
+        footprints,
+        rows,
+        mips,
+        layout: target.layout,
+        ticket: target.ticket,
+    })
+}
+
+/// Indices into `ranges` keeping only the latest entry for each `(at, end)`
+/// destination, in execution order.
+fn dedup_last_indices(ranges: &[(usize, usize)]) -> Vec<usize> {
+    let mut last_for: HashMap<(usize, usize), usize> = HashMap::with_capacity(ranges.len());
+    for (i, &range) in ranges.iter().enumerate() {
+        last_for.insert(range, i);
+    }
+    let mut kept: Vec<usize> = last_for.into_values().collect();
+    kept.sort_unstable();
+    kept
+}
+
+/// Whether any two half-open ranges `[at, end)` overlap.
+fn ranges_overlap(ranges: &[(usize, usize)]) -> bool {
+    if ranges.len() < 2 {
+        return false;
+    }
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).any(|w| w[0].1 > w[1].0)
+}
+
+/// Lands a batch of texture readbacks: keeps only the last write per `(at, end)`
+/// and tiles non-overlapping destinations in parallel across `crate::land::each`.
+pub(crate) fn land_all(backs: &[Back]) {
+    if backs.is_empty() {
+        return;
+    }
+    if backs.len() == 1 {
+        land(&backs[0]);
+        return;
+    }
+    let ranges: Vec<(usize, usize)> = backs.iter().map(Back::range).collect();
+    let kept_idx = dedup_last_indices(&ranges);
+    let kept: Vec<&Back> = kept_idx.iter().map(|&i| &backs[i]).collect();
+    let kept_ranges: Vec<(usize, usize)> = kept_idx.iter().map(|&i| ranges[i]).collect();
+    if kept.len() < 2 || ranges_overlap(&kept_ranges) {
+        for back in kept {
+            land(back);
+        }
+    } else {
+        crate::land::each(kept.len(), &|i| land(kept[i]));
+    }
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
+    thread_local! {
+        static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+    let Some(buffer) = back.buffer.as_ref() else {
+        return;
+    };
     let _mapping = crate::watch::title_memory_reading();
-    let _ticket_guard = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ticket_guard = TICKETS.read().unwrap_or_else(|e| e.into_inner());
     if !back.ticket.valid.load(Ordering::Acquire) {
         let skipped = STALE.fetch_add(1, Ordering::Relaxed) + 1;
         if skipped.is_power_of_two() {
@@ -212,39 +284,50 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
-    // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
-        return;
-    }
-    let mut data = std::ptr::null_mut();
-    // SAFETY: our read-back buffer, written by the list that has run.
-    unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
+    let landed = SCRATCH.with(|cell| {
+        let mut tiled = cell.borrow_mut();
+        tiled.resize(size, 0);
+        // Keep title bytes the subresources do not cover.
+        if !crate::host::read_into(at as *const u8, &mut tiled[..size]) {
+            return false;
         }
-    }
-    for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
-        let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
-        let f = footprint.Footprint;
-        let pitch = f.RowPitch as usize;
-        let len = pitch * rows as usize * f.Depth as usize;
-        // SAFETY: the subresource's part of the mapped buffer.
-        let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
-            // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
-            return;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: our read-back buffer, written by the list that has run.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+                return false;
+            }
         }
-    }
-    // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
-    let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
-    if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
+            let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let len = pitch * rows as usize * f.Depth as usize;
+            // SAFETY: the subresource's part of the mapped buffer.
+            let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
+            if let Err(e) = back.layout.tile(&mut tiled[..size], mip, slice, linear, pitch, pitch * rows as usize) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
+                // SAFETY: mapped above.
+                unsafe { buffer.Unmap(0, None) };
+                return false;
+            }
+        }
+        // SAFETY: mapped above.
+        unsafe { buffer.Unmap(0, None) };
+        crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+        // Cap retained scratch capacity so outlier large textures don't pin RAM.
+        if tiled.capacity() > (4 << 20) {
+            tiled.clear();
+            tiled.shrink_to(1 << 20);
+        }
+        true
+    });
+    if landed {
+        let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
+        if copied == 1 || copied.is_multiple_of(128) {
+            tracing::info!(copied, bytes = size, "texture readback landed");
+        }
     }
 }
 
@@ -269,5 +352,19 @@ mod tests {
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
         assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dedup_keeps_last_write_per_range_and_detects_overlaps() {
+        let ranges = [
+            (0x1000, 0x2000),
+            (0x3000, 0x4000),
+            (0x1000, 0x2000),
+            (0x5000, 0x6000),
+            (0x3000, 0x4000),
+        ];
+        assert_eq!(dedup_last_indices(&ranges), vec![2, 3, 4]);
+        assert!(!ranges_overlap(&[(0x1000, 0x2000), (0x2000, 0x3000), (0x5000, 0x6000)]));
+        assert!(ranges_overlap(&[(0x1000, 0x2500), (0x2000, 0x3000)]));
     }
 }

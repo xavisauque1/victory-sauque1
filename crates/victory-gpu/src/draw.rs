@@ -91,7 +91,7 @@ fn early_budgets() -> (u64, u64) {
         let ms = |name: &str, default: u64| {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
         };
-        (ms("VICTORY_EARLY_TEXTURES_MS", 12), ms("VICTORY_BAKE_TEXTURES_MS", 1500))
+        (ms("VICTORY_EARLY_TEXTURES_MS", 4), ms("VICTORY_BAKE_TEXTURES_MS", 200))
     })
 }
 
@@ -217,7 +217,7 @@ const WINDOW_MOST: u64 = 64;
 /// before, at the next submission.
 fn windows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_none_or(|v| v != "0"))
 }
 
 /// Whether indirect executions of one record are clamped in batches
@@ -241,18 +241,18 @@ fn windows() -> bool {
 /// ours: there is nothing between them to wait for but draws that store to
 /// no buffer.
 ///
-/// `VICTORY_INDIRECT_BATCH=2`: a dispatch does not end the batch before the
+/// `VICTORY_INDIRECT_BATCH=2` (default): a dispatch does not end the batch before the
 /// title waits for it (a barrier, or a pipeline sync) or draws: what a
 /// dispatch writes is not there for a later command without a wait, and
 /// dispatches the title runs side by side (its tile classes, up to 92 at a
-/// time) are not held up by waits of ours. Off: whether the title has ways
-/// to wait that do not pass through its lists' methods is not known.
+/// time) are not held up by waits of ours.
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
+        Ok("1") => 1,
         Ok("2") => 2,
-        _ => 1,
+        _ => 2,
     })
 }
 
@@ -1398,7 +1398,11 @@ impl State {
         }
         if self.depth != 0 {
             // A depth texture shaders also write: what they wrote, first.
-            list.twin_use(self.depth as This, false, true);
+            // Only mark the depth side written when the DSV is writable and
+            // the bound pipeline actually writes depth or stencil.
+            let writes_depth =
+                self.depth_state != DEPTH_READ && (p.writes_depth || p.writes_stencil);
+            list.twin_use(self.depth as This, false, writes_depth);
             // A view that writes neither plane keeps the texture readable:
             // the depth read state, together with the shader read states
             // if this draw's shaders read the same texture (the write state
@@ -2216,14 +2220,14 @@ impl State {
         // The rest waits for the next frames, as it does past the bytes.
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
+            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(20)
         }));
-        // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
-        // surfaces at 192 MB a frame) gets three times the bytes and the time until it
-        // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
+        // A backlog (a scene's first minutes) gets twice the bytes and time until it
+        // drains (capped at 2x so streaming bursts never stall a frame to ~1 FPS);
+        // `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
-        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 3, span * 3) } else { (per_frame, span) };
+        let (per_frame, span) = if catchup && on_time >= 1024 { (per_frame * 2, span * 2) } else { (per_frame, span) };
         // A run made early (`State::early_textures`) has a budget of its
         // own: its bytes on top of what the frame has spent so far.
         // (Not `most`: that is the longest wait between looks, used below.)
@@ -3206,20 +3210,17 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = indexed
-                .iter()
-                .filter(|index| index.table_slot == slot)
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
+            let mut selected: Few<u32, 8> = Few::default();
+            for index in indexed.iter().filter(|index| index.table_slot == slot) {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
             selected.sort_unstable();
             selected.dedup();
             let n = entries()
@@ -3270,7 +3271,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if entries().any(|u| u.table_offset_dwords / 8 == k) {
                         continue;
                     }
@@ -4044,7 +4045,7 @@ fn depth_state(texture: &ID3D12Resource, desc: Option<&D3D12_DEPTH_STENCIL_VIEW_
 
 /// A few things, up to `N` of them without memory of the heap: what a draw's
 /// tables are gone through with, some six lists a stage.
-struct Few<T, const N: usize> {
+pub(crate) struct Few<T, const N: usize> {
     few: [T; N],
     len: usize,
     /// All of them, if they are more.
@@ -4068,6 +4069,23 @@ impl<T: Copy, const N: usize> Few<T, N> {
             }
             self.many.push(what);
         }
+    }
+}
+
+impl<T: Copy + PartialEq, const N: usize> Few<T, N> {
+    fn dedup(&mut self) {
+        if !self.many.is_empty() {
+            self.many.dedup();
+            return;
+        }
+        let mut write = 0;
+        for read in 0..self.len {
+            if write == 0 || self.few[read] != self.few[write - 1] {
+                self.few[write] = self.few[read];
+                write += 1;
+            }
+        }
+        self.len = write;
     }
 }
 
@@ -4396,15 +4414,16 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 }
 
 /// Per-frame texture staging byte budget scaled from the adapter's local VRAM
-/// budget (`None` keeps the 192 MiB 12 GiB baseline).
+/// budget (`VICTORY_TEXTURE_STAGE_MB` overrides). Time-capped separately by
+/// `VICTORY_TEXTURE_STAGE_MS` (default 20 ms) so bursts never stall a frame.
 fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     const GIB: u64 = 1 << 30;
     const MIB: u64 = 1 << 20;
     match vram_budget {
-        Some(budget) if budget <= 6 * GIB => 96 * MIB,
-        Some(budget) if budget >= 20 * GIB => 384 * MIB,
-        Some(budget) if budget > 12 * GIB => 256 * MIB,
-        _ => 192 * MIB,
+        Some(budget) if budget <= 6 * GIB => 48 * MIB,
+        Some(budget) if budget >= 20 * GIB => 256 * MIB,
+        Some(budget) if budget > 12 * GIB => 192 * MIB,
+        _ => 96 * MIB,
     }
 }
 
@@ -4416,17 +4435,17 @@ mod tests {
     fn staging_budget_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;
         const MIB: u64 = 1 << 20;
-        assert_eq!(staging_budget_per_frame(None), 192 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(4 * GIB)), 96 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(6 * GIB)), 96 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(8 * GIB)), 192 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(12 * GIB)), 192 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(13 * GIB)), 256 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(14 * GIB)), 256 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(16 * GIB)), 256 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
-        assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+        assert_eq!(staging_budget_per_frame(None), 96 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(4 * GIB)), 48 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(6 * GIB)), 48 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(8 * GIB)), 96 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(12 * GIB)), 96 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(13 * GIB)), 192 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(14 * GIB)), 192 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(16 * GIB)), 192 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 256 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 256 * MIB);
+        assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 256 * MIB);
     }
 }
 

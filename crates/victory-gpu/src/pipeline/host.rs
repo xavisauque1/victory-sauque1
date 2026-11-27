@@ -381,6 +381,10 @@ pub(crate) struct HostPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
+    /// Whether the graphics/mesh pipeline enables depth writes (`DepthEnable && DepthWriteMask != ZERO`).
+    pub(crate) writes_depth: bool,
+    /// Whether the graphics/mesh pipeline enables stencil writes (`StencilEnable && StencilWriteMask != 0`).
+    pub(crate) writes_stencil: bool,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
@@ -635,6 +639,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,
+                writes_depth: false,
+                writes_stencil: false,
                 pso,
                 root,
                 stages: bound,
@@ -648,6 +654,9 @@ impl HostPipeline {
         let Some(g) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        let writes_depth =
+            g.depth.DepthEnable.as_bool() && g.depth.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
+        let writes_stencil = g.depth.StencilEnable.as_bool() && g.depth.StencilWriteMask != 0;
         let depth_bounds = if g.depth_bounds {
             if host.depth_bounds() {
                 true
@@ -688,6 +697,8 @@ impl HostPipeline {
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
+                writes_depth,
+                writes_stencil,
                 pso,
                 root,
                 stages: bound,
@@ -804,6 +815,8 @@ impl HostPipeline {
         Some(HostPipeline {
             compute: false,
             mesh: false,
+            writes_depth,
+            writes_stencil,
             pso,
             root,
             stages: bound,

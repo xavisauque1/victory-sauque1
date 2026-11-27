@@ -76,3 +76,10 @@
 *.swp
 Thumbs.db
 .DS_Store
+
+# Local logs & personal config
+*.txt
+!README*.txt
+log_*
+/target/
+victory.toml

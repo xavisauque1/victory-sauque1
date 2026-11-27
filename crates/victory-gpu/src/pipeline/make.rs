@@ -127,25 +127,53 @@ fn wait_budget() -> Duration {
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
+            .unwrap_or(12);
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
 }
 
-/// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
-/// 10 s; 0: like the others). Below the title's 30 s watchdog.
-fn screen_budget() -> Duration {
-    static BUDGET: OnceLock<Duration> = OnceLock::new();
-    *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_SCREEN_WAIT_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(10_000);
-        Duration::from_millis(millis)
+/// Frames at startup that keep a longer default wait budget for screen passes
+/// so initial boot/loading passes are not dropped before gameplay starts.
+const STARTUP_SCREEN_FRAMES: u64 = 60;
+const STARTUP_SCREEN_WAIT_MS: u64 = 2_000;
+const GAMEPLAY_SCREEN_WAIT_MS: u64 = 150;
+
+fn screen_budget_override() -> Option<u64> {
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let override_ms = std::env::var("VICTORY_SCREEN_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        tracing::info!(
+            override_ms = ?override_ms,
+            startup_ms = STARTUP_SCREEN_WAIT_MS,
+            gameplay_ms = GAMEPLAY_SCREEN_WAIT_MS,
+            startup_frames = STARTUP_SCREEN_FRAMES,
+            "screen pipeline wait budget"
+        );
+        override_ms
     })
+}
+
+fn screen_budget_for(frame: u64, override_ms: Option<u64>) -> Duration {
+    let millis = override_ms.unwrap_or(if frame < STARTUP_SCREEN_FRAMES {
+        STARTUP_SCREEN_WAIT_MS
+    } else {
+        GAMEPLAY_SCREEN_WAIT_MS
+    });
+    Duration::from_millis(millis)
+}
+
+/// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`;
+/// default: 2,000 ms for the first 60 startup frames, 150 ms in gameplay; 0: like the others).
+fn screen_budget(frame: u64) -> Duration {
+    screen_budget_for(frame, screen_budget_override())
 }
 
 /// Whether passes over the screen go before the others.
 fn screens_first() -> bool {
-    !screen_budget().is_zero()
+    screen_budget_override() != Some(0)
 }
 
 /// Pipelines queued and not made yet.
@@ -203,7 +231,7 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let budget = if screen { screen_budget(frame) } else { wait_budget() };
     if budget.is_zero() {
         return;
     }
@@ -397,12 +425,12 @@ fn next(screens_only: bool) -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. They run below the
-/// title's own threads, and a cold cache queues hundreds at once.
+/// 64), else one third of the logical processors, 2 to 6 (keeping cores free
+/// for the title's own threads on 8C/16T CPUs).
 fn worker_count(asked: Option<usize>, processors: usize) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
-        None => (processors * 2 / 3).clamp(2, 16),
+        None => (processors / 3).clamp(2, 6),
     }
 }
 
@@ -484,8 +512,9 @@ mod tests {
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
         assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
+        assert_eq!(worker_count(None, 16), 5);
+        assert_eq!(worker_count(None, 24), 6);
+        assert_eq!(worker_count(None, 64), 6);
         assert_eq!(worker_count(Some(0), 24), 1);
         assert_eq!(worker_count(Some(20), 24), 20);
     }
@@ -577,5 +606,15 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn screen_budget_relaxes_at_startup_and_tightens_in_gameplay() {
+        assert_eq!(screen_budget_for(0, None), Duration::from_millis(STARTUP_SCREEN_WAIT_MS));
+        assert_eq!(screen_budget_for(59, None), Duration::from_millis(STARTUP_SCREEN_WAIT_MS));
+        assert_eq!(screen_budget_for(60, None), Duration::from_millis(GAMEPLAY_SCREEN_WAIT_MS));
+        assert_eq!(screen_budget_for(500, None), Duration::from_millis(GAMEPLAY_SCREEN_WAIT_MS));
+        assert_eq!(screen_budget_for(0, Some(0)), Duration::ZERO);
+        assert_eq!(screen_budget_for(120, Some(750)), Duration::from_millis(750));
     }
 }
