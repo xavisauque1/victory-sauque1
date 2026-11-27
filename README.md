@@ -7,7 +7,7 @@ A stable 30 fps or more without ray tracing, then as high a frame rate and as lo
 
 The way there is porting and optimizing the translation layer: reducing CPU/GPU synchronization overhead, coalescing memory transfers, and pre-translating shaders ahead of time into a versioned store kept between builds. Ray tracing stays optional and off by default. After frame rate stability, the focus is visual integrity: fixing texture pop-in, asset streaming, and indoor/outdoor lighting consistency.
 
-> **Disclaimer:** This repository contains no game files, code, or assets. You need your own legal copy of the title. It is not affiliated with or endorsed by the game's developer or publisher.
+> **Disclaimer:** This repository contains no game files, code, or assets. You need your own legal copy of the title. It is not affiliated with or endorsed by the title's developer or publisher.
 
 ---
 
@@ -16,8 +16,8 @@ The measurements and observations below come from a Windows 11 PC with an **AMD 
 
 | Scenario / Metric | Current Status & Observations |
 | :--- | :--- |
-| **Prologue & Open World Stability** | Full prologue (~28 min) and extended coastal/urban open-world runs completed with zero GPU device removals once the RDNA 3 driver shader cache is warmed up. |
-| **Daylight Exterior, Water & Foliage** | Clean rendering across ocean reflections, distant bridges, palm foliage, shadows, UI/map, and mobile phone screens. |
+| **Opening & Open World Stability** | Extended opening runs (~28 min) and coastal/urban open-world sessions completed with zero GPU device removals once the RDNA 3 driver shader cache is warmed up. |
+| **Daylight Exterior, Water & Foliage** | Clean rendering across ocean reflections, distant structures, foliage, shadows, UI overlays, and in-world screens. |
 | **Streaming & Pop-in Mitigation** | Increased staging budget (192 MiB for 16 GB VRAM), extended host RAM retention (`ram_idle_for = 300s`), and larger heap pools prevent repetitive `MakeResident` evictions and cut texture queue backlogs. |
 | **Translated Shaders** | **25,782** of 25,985 shaders translated and cached in ~35 s on NVMe (`203` unsupported geometry/data-only containers skipped). |
 | **Memory Footprint** | ~20–30 GB system RAM used; 16 GB VRAM holds active textures and render targets cleanly. |
@@ -29,7 +29,7 @@ Building on top of the upstream RDNA 3 / RX 7900 XTX tree, this branch includes 
 - **Reactive parallel `sync_heaps`:** Lowered `SYNC_PARALLEL_MIN` to 4 pages with thread-local scan buffers (`SCAN_BUF`) to eliminate repetitive 64 KiB zero-allocations per page.
 - **Fast `relay_card_back` filtering:** Replaced per-frame 43k linear scans and binary searches with direct `partition_point` range lookups over flagged pieces.
 - **Tuned 16 GB VRAM / 48 GB RAM budgets:** Raised `staging_budget_per_frame` to 192 MiB (`> 12 GiB` VRAM), `room_percent` to 94%, `ram_idle_for` to 300 s (`> 16 GiB` free RAM), and enlarged staging/spare block pools.
-- **Deduplicated & pooled texture read-back (`texback`) + lock-free pipeline workers (`pipeline/make.rs`):** Reliable water buoyancy and background PSO compilation without blocking the main thread.
+- **Deduplicated & pooled texture read-back (`texback`) + lock-free pipeline workers (`pipeline/make.rs`):** Reliable physics/water read-backs and background PSO compilation without blocking the main thread.
 
 ---
 
@@ -46,7 +46,7 @@ Building on top of the upstream RDNA 3 / RX 7900 XTX tree, this branch includes 
 | `VICTORY_OUTPUT=1920x1080` | Forces the title to render at 1080p under the Series X profile. |
 | `VICTORY_FRAME_INTERVAL_MS=16.667` | Unlocks frame pacing above 30 fps while keeping the game clock accurate. |
 | `VICTORY_TEXTURE_STORE=1` | Keeps converted textures cached between runs. |
-| `VICTORY_KBM_GTA=1` | Optional GTA V PC-style keyboard & mouse mapping (`F2` or `~` toggles mouse-look). |
+| `VICTORY_KBM_GTA=1` | Optional PC-style keyboard & mouse mapping (`F2` or `~` toggles mouse-look). |
 
 ---
 
@@ -58,7 +58,7 @@ Building on top of the upstream RDNA 3 / RX 7900 XTX tree, this branch includes 
 - DirectX 12 Ultimate GPU (Shader Model 6.6 + Mesh Shaders)
 - [Rust toolchain](https://rustup.rs/) + MSVC Build Tools
 - NVMe SSD strongly recommended for `game_dir` and `cache_dir`
-- Your own dump of the title (`game_scarlett_master.exe`)
+- Your own legal dump of the title executable
 
 ### Quick Start (Clone, Build & Run)
 
@@ -76,7 +76,7 @@ Building on top of the upstream RDNA 3 / RX 7900 XTX tree, this branch includes 
    .\target\release\victory.exe shaders
 
 4. **Launch the title directly:**
-   .\target\release\victory.exe run "D:\Path\To\Your\Dump\game_scarlett_master.exe" --execute
+   .\target\release\victory.exe run "D:\Path\To\Your\Dump\<title_executable>.exe" --execute
 
 *(Alternatively, you can use `scripts\play.ps1 -Exe <path_to_exe>` or `-Safe` if troubleshooting).*
 
