@@ -107,9 +107,14 @@ struct Last {
     hot_until: u64,
 }
 
-/// Frames a guarded texture is hashed at every check from its first check,
-/// and after the hash found a change the guard did not see.
-const HOT_FRAMES: u64 = 64;
+/// Initial frames a newly seen guarded texture is hashed at every check
+/// (enough to catch video/UI ring buffers without hashing every streamed city
+/// texture for 64 frames).
+const INITIAL_HOT_FRAMES: u64 = 8;
+
+/// Frames a guarded texture stays hashed at every check after the hash
+/// actually catches a write the guard did not see.
+const HOT_FRAMES: u64 = 32;
 
 /// Whether a guarded texture whose memory the hash found changed although
 /// the guard saw no write is hashed at every check for a while
@@ -1214,17 +1219,24 @@ impl Staging {
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
-            const HASH_EVERY: u64 = 8;
+            static HASH_EVERY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            let hash_every = *HASH_EVERY.get_or_init(|| {
+                std::env::var("VICTORY_TEXTURE_HASH_EVERY")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(32)
+            });
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
-                .is_multiple_of(HASH_EVERY);
-            // A texture starts hot: one written that way from its first
-            // frames on changes before the hash has ever caught it.
+                .is_multiple_of(hash_every);
+            // A texture starts hot briefly to catch ring-buffered video/UI
+            // textures written through another view.
             if last.hot_until == 0 {
-                last.hot_until = frame + HOT_FRAMES;
+                last.hot_until = frame + INITIAL_HOT_FRAMES;
             }
             let hot = hot_textures() && frame < last.hot_until;
             if unwritten && !turn && !hot {
@@ -2064,7 +2076,7 @@ mod allocation_costs {
                 seen.push(digest(&bytes));
             }
         }
-        let text: Vec<u8> = (0..400u32).map(|i| (i * 37 >> 2) as u8).collect();
+        let text: Vec<u8> = (0..400u32).map(|i| ((i * 37) >> 2) as u8).collect();
         for at in 0..399 {
             let mut bytes = text.clone();
             bytes.swap(at, at + 1);

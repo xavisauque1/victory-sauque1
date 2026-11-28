@@ -22,6 +22,9 @@ pub struct Config {
     pub data_dir: PathBuf,
     /// Other titles used to exercise platform-level code.
     pub test_titles: Vec<PathBuf>,
+    /// Optional directory containing AMD FidelityFX SDK 2.x DX12 DLLs
+    /// (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`).
+    pub fidelityfx_dir: Option<PathBuf>,
     /// The config file that was read, if any.
     pub source: Option<PathBuf>,
 }
@@ -41,6 +44,7 @@ struct FilePaths {
     data_dir: Option<PathBuf>,
     #[serde(default)]
     test_titles: Vec<PathBuf>,
+    fidelityfx_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -96,6 +100,7 @@ impl Config {
             cache_dir,
             data_dir,
             test_titles,
+            fidelityfx_dir: env_path("VICTORY_FIDELITYFX_DIR").or(file.fidelityfx_dir),
             source,
         })
     }
@@ -205,6 +210,30 @@ mod tests {
             explicit_config_path(set),
             Some(PathBuf::from("custom.toml"))
         );
+    }
+
+    #[test]
+    fn fidelityfx_dir_env_overrides_file_and_empty_falls_back() {
+        let file = FilePaths {
+            fidelityfx_dir: Some("ffx-from-file".into()),
+            ..Default::default()
+        };
+        let from_env = |k: &str| {
+            (k == "VICTORY_FIDELITYFX_DIR").then(|| OsString::from("ffx-from-env"))
+        };
+        let cfg = Config::resolve(file, None, from_env).unwrap();
+        assert_eq!(cfg.fidelityfx_dir, Some(PathBuf::from("ffx-from-env")));
+
+        let file = FilePaths {
+            fidelityfx_dir: Some("ffx-from-file".into()),
+            ..Default::default()
+        };
+        let empty_env = |k: &str| (k == "VICTORY_FIDELITYFX_DIR").then(OsString::new);
+        let cfg = Config::resolve(file, None, empty_env).unwrap();
+        assert_eq!(cfg.fidelityfx_dir, Some(PathBuf::from("ffx-from-file")));
+
+        let cfg = Config::resolve(FilePaths::default(), None, |_| None).unwrap();
+        assert_eq!(cfg.fidelityfx_dir, None);
     }
 
     #[test]

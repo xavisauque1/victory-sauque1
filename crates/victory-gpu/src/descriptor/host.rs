@@ -142,6 +142,10 @@ pub(crate) struct HostHeap {
     /// New ones of them that wait for a draw ([`HostHeap::copied_wait`]),
     /// by the frame they were found in.
     waiting: Mutex<std::collections::VecDeque<(u64, Vec<u32>)>>,
+    /// Earliest frame at which the front of `waiting` becomes due (`u64::MAX`:
+    /// empty), so `copied_before` skips locking `waiting` on submissions where
+    /// nothing is due yet.
+    waiting_due: std::sync::atomic::AtomicU64,
     /// The slots made from a texture whose memory was found away, with what
     /// they were made from and when that was
     /// ([`HostHeap::texture_slot_gone`]).
@@ -210,6 +214,10 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: std::sync::Arc<Mutex<Spans>>,
+    /// Lock-free bitset of title slots currently tracked in `placed`, so
+    /// [`HostHeap::note_buffer`] avoids locking `self.placed` for buffer views
+    /// and null clears (99% of mirrored slots).
+    placed_slots: Slots,
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -1540,6 +1548,7 @@ impl HostHeap {
             quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
+            waiting_due: std::sync::atomic::AtomicU64::new(u64::MAX),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
@@ -1562,6 +1571,7 @@ impl HostHeap {
                 }
                 spans
             },
+            placed_slots: Slots::new(count as usize),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2474,23 +2484,34 @@ impl HostHeap {
         };
         let stale = {
             use std::sync::atomic::Ordering::Relaxed;
-            let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            let span = placed_view.and_then(|(resource, start, first, held)| {
-                Some((start, start.saturating_add(placed.bytes(resource)?), first, held))
-            });
-            match span {
-                Some((start, end, first, held)) => {
-                    SPANNED[0].fetch_min(start, Relaxed);
-                    SPANNED[1].fetch_max(end, Relaxed);
-                    placed.rule = stale_rule();
-                    let stale = placed.note(index, start, end, !seen);
-                    placed.shows(index, first, held);
-                    // (Under the lock of `placed`: a later write of one of
-                    // them comes by here before it makes the slot.)
-                    stale.into_iter().map(|slot| (slot, self.made.get(slot).unwrap_or(0))).collect()
+            match placed_view {
+                Some((resource, start, first, held)) => {
+                    let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                    match placed.bytes(resource).map(|bytes| (start, start.saturating_add(bytes))) {
+                        Some((start, end)) => {
+                            self.placed_slots.put(index);
+                            SPANNED[0].fetch_min(start, Relaxed);
+                            SPANNED[1].fetch_max(end, Relaxed);
+                            placed.rule = stale_rule();
+                            let stale = placed.note(index, start, end, !seen);
+                            placed.shows(index, first, held);
+                            // (Under the lock of `placed`: a later write of one of
+                            // them comes by here before it makes the slot.)
+                            stale.into_iter().map(|slot| (slot, self.made.get(slot).unwrap_or(0))).collect()
+                        }
+                        None => {
+                            if self.placed_slots.remove(index) {
+                                placed.forget(index);
+                            }
+                            Vec::new()
+                        }
+                    }
                 }
                 None => {
-                    placed.forget(index);
+                    if self.placed_slots.remove(index) {
+                        let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+                        placed.forget(index);
+                    }
                     Vec::new()
                 }
             }
@@ -2568,27 +2589,54 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
-                views.recording = recording;
+            let frame = crate::frame::current();
+            if views.frame != frame {
+                views.frame = frame;
                 views.made.clear();
+                views.next_slot = 0;
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
+            let refresh_texture = views
+                .made
+                .get(&words)
+                .is_some_and(|m| m.listed.texture && m.recording != recording);
+            if refresh_texture {
+                let Some(view) = super::view_at(words[1], words[2]) else {
+                    views.made.remove(&words);
+                    return None;
+                };
+                let at = views.made[&words].at;
+                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                if let Some(made) = views.made.get_mut(&words) {
+                    made.view = view;
+                    made.kept = kept;
+                    made.recording = recording;
+                    made.listed.ready = (0, 0, false);
+                    made.listed.tabled = None;
+                }
+            } else if let Some(made) = views.made.get_mut(&words) {
+                if made.recording != recording {
+                    made.recording = recording;
+                    made.listed.ready = (0, 0, false);
+                    made.listed.tabled = None;
+                }
+            } else {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
+                let at = views.next_slot;
                 // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                if at + 2 > ListViews::SLOTS || matches!(view, View::Constant(..)) {
                     return None;
                 }
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                views.next_slot = at + 2;
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
                     texture: is_texture_view(&view),
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
+                views.made.insert(words, ListView { recording, view, at, twin, kept, listed });
             }
             let made = &views.made[&words];
             self.copy_from(index, views.slot(made.at));
@@ -2936,17 +2984,26 @@ impl HostHeap {
     /// New records the title copied into slots `slots` in `frame` wait for
     /// the draw that may read them through a table.
     pub(crate) fn copied_wait(&self, frame: u64, slots: Vec<u32>) {
-        self.waiting.lock().unwrap_or_else(|e| e.into_inner()).push_back((frame, slots));
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.push_back((frame, slots));
+        if let Some(&(first, _)) = waiting.front() {
+            self.waiting_due.store(first.saturating_add(COPIED_GRACE), std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// The slots that have waited long enough at `frame`
     /// ([`HostHeap::copied_wait`]), each once.
     pub(crate) fn copied_before(&self, frame: u64) -> Vec<u32> {
+        if self.waiting_due.load(std::sync::atomic::Ordering::Acquire) > frame {
+            return Vec::new();
+        }
         let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         while waiting.front().is_some_and(|(written, _)| written + COPIED_GRACE <= frame) {
             out.extend(waiting.pop_front().into_iter().flat_map(|(_, slots)| slots));
         }
+        let next = waiting.front().map_or(u64::MAX, |&(written, _)| written.saturating_add(COPIED_GRACE));
+        self.waiting_due.store(next, std::sync::atomic::Ordering::Release);
         drop(waiting);
         out.sort_unstable();
         out.dedup();
@@ -4347,16 +4404,25 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    const COARSE: usize = 128;
     const AT_A_TIME: usize = 16;
+    let coarse = COARSE * step;
     let block = AT_A_TIME * step;
-    for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
-        if old == new {
+    for (c, (old_c, new_c)) in last.chunks_mut(coarse).zip(records.chunks(coarse)).enumerate() {
+        if old_c == new_c {
             continue;
         }
-        for (n, (old, new)) in old.chunks_exact_mut(step).zip(new.chunks_exact(step)).enumerate() {
-            if old != new {
-                old.copy_from_slice(new);
-                out.push(first + (b * AT_A_TIME + n) as u32);
+        let base_c = c * COARSE;
+        for (b, (old, new)) in old_c.chunks_mut(block).zip(new_c.chunks(block)).enumerate() {
+            if old == new {
+                continue;
+            }
+            let base = base_c + b * AT_A_TIME;
+            for (n, (old, new)) in old.chunks_exact_mut(step).zip(new.chunks_exact(step)).enumerate() {
+                if old != new {
+                    old.copy_from_slice(new);
+                    out.push(first + (base + n) as u32);
+                }
             }
         }
     }
@@ -5458,6 +5524,7 @@ pub(crate) struct Listed {
 }
 
 struct ListView {
+    recording: u64,
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
@@ -5466,18 +5533,19 @@ struct ListView {
     listed: Listed,
 }
 
-/// The descriptors a thread made for one recording of a list, by the record
+/// The descriptors a thread made during the current frame, by the record
 /// they were made from, in a heap the card does not see.
 ///
 /// The title's culling and lighting dispatches each bind a table of their own
 /// that differs in one constant buffer, and the same thirty views beside it:
 /// each was found, checked, made and brought up to date anew for every
 /// dispatch, some 2,500 indirect dispatches in the one recording job the
-/// frame waits for last (timeline waits-2: 24 of 65 ms). Here a list makes a
-/// view once, as it makes a table once (`crate::draw::State::tables`), and
-/// copies its descriptor.
+/// frame waits for last (timeline waits-2: 24 of 65 ms). Keeping buffer views
+/// and their raw twins warm across command lists of the same frame avoids
+/// re-creating thousands of identical SRV/UAV descriptors per frame.
 struct ListViews {
-    recording: u64,
+    frame: u64,
+    next_slot: u32,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -5485,7 +5553,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    const SLOTS: u32 = 16384;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -5501,7 +5569,7 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews { frame: u64::MAX, next_slot: 0, heap, step, start, made: Default::default() })
         }
     }
 
@@ -5519,16 +5587,16 @@ thread_local! {
 pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
-        let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        let views = views.as_ref()?;
+        views.made.get(&words).filter(|m| m.recording == recording).map(|m| m.view.clone())
     })
 }
 
 /// Notes what is known of the record `words` in `recording`.
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
-        if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+        if let Some(views) = views.borrow_mut().as_mut()
+            && let Some(made) = views.made.get_mut(&words).filter(|m| m.recording == recording)
         {
             made.listed = listed;
         }

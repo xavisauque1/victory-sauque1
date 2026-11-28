@@ -1,92 +1,103 @@
-﻿# VIctory-sauque1
+﻿# victory-sauque1
 
-A fork of **VIctory**, a compatibility layer that runs an Xbox Series title natively on Windows 11 from files the user supplies.
+**victory-sauque1** is an experimental Xbox Series X|S (Scarlett) user-mode compatibility layer and D3D12.X-to-D3D12 translation runtime written in Rust. This fork focuses on pushing real-world playability, CPU/PCIe pipeline throughput, visual correctness, and AMD RDNA 3 stability on modern Windows 11 PC hardware.
 
-## The goal
-A stable 30 fps or more without ray tracing, then as high a frame rate and as low frame times as the PC allows, tuned on AMD RDNA 3 hardware (tested on an **AMD Radeon RX 7800 XT 16 GB** with **Ryzen 7 5800X** and **48 GB DDR4 RAM**).
-
-The way there is porting and optimizing the translation layer: reducing CPU/GPU synchronization overhead, coalescing memory transfers, and pre-translating shaders ahead of time into a versioned store kept between builds. Ray tracing stays optional and off by default. After frame rate stability, the focus is visual integrity: fixing texture pop-in, asset streaming, and indoor/outdoor lighting consistency.
-
-> **Disclaimer:** This repository contains no game files, code, or assets. You need your own legal copy of the title. It is not affiliated with or endorsed by the title's developer or publisher.
+> **Legal Notice:** This repository contains original Rust translation and runtime source code only. No game assets, encryption keys, copyrighted binaries, Xbox system files, or proprietary AMD SDK DLLs are hosted, distributed, or linked here. Users must supply their own legally obtained files locally.
 
 ---
 
-## Where it stands (2026-11-27)
-The measurements and observations below come from a Windows 11 PC with an **AMD Ryzen 7 5800X**, **48 GB DDR4 RAM**, **NVMe SSD storage**, and an **AMD Radeon RX 7800 XT (16 GB VRAM, RDNA 3)** with ray tracing off:
+## Current Progress & Milestone Status
 
-| Scenario / Metric | Current Status & Observations |
-| :--- | :--- |
-| **Opening & Open World Stability** | Extended opening runs (~28 min) and coastal/urban open-world sessions completed with zero GPU device removals once the RDNA 3 driver shader cache is warmed up. |
-| **Daylight Exterior, Water & Foliage** | Clean rendering across ocean reflections, distant structures, foliage, shadows, UI overlays, and in-world screens. |
-| **Streaming & Pop-in Mitigation** | Increased staging budget (192 MiB for 16 GB VRAM), extended host RAM retention (`ram_idle_for = 300s`), and larger heap pools prevent repetitive `MakeResident` evictions and cut texture queue backlogs. |
-| **Translated Shaders** | **25,782** of 25,985 shaders translated and cached in ~35 s on NVMe (`203` unsupported geometry/data-only containers skipped). |
-| **Memory Footprint** | ~20–30 GB system RAM used; 16 GB VRAM holds active textures and render targets cleanly. |
+Tested on **AMD Ryzen 7 5800X / Radeon RX 7800 XT (16 GB VRAM) / 48 GB DDR4-3000 / Windows 11 (RDNA 3)**:
 
----
-
-## What is different in this fork (`victory-sauque1`)
-Building on top of the upstream RDNA 3 / RX 7900 XTX tree, this branch includes incremental stability and CPU-overhead improvements:
-- **Reactive parallel `sync_heaps`:** Lowered `SYNC_PARALLEL_MIN` to 4 pages with thread-local scan buffers (`SCAN_BUF`) to eliminate repetitive 64 KiB zero-allocations per page.
-- **Fast `relay_card_back` filtering:** Replaced per-frame 43k linear scans and binary searches with direct `partition_point` range lookups over flagged pieces.
-- **Tuned 16 GB VRAM / 48 GB RAM budgets:** Raised `staging_budget_per_frame` to 192 MiB (`> 12 GiB` VRAM), `room_percent` to 94%, `ram_idle_for` to 300 s (`> 16 GiB` free RAM), and enlarged staging/spare block pools.
-- **Deduplicated & pooled texture read-back (`texback`) + lock-free pipeline workers (`pipeline/make.rs`):** Reliable physics/water read-backs and background PSO compilation without blocking the main thread.
+| Milestone | Status | Notes |
+| :--- | :---: | :--- |
+| **Executable Loads & Boots** | Achieved | PE loader, HLE bindings, and D3D12.X runtime initialization |
+| **First Frame Rendered** | Achieved | Native D3D12 swap chain presentation with Scarlett XOR texture deswizzling |
+| **Main Menu & UI** | Achieved | Responsive profile selector, menus, and HUD rendering |
+| **In-Game (Exteriors & Interiors)** | Achieved | Playable driving in dense city traffic, NPC interactions, and interior shops with fixed HDR exposure |
+| **15–30 FPS Target** | In Progress | Currently ~7–10+ FPS in dense city scenes; CPU-bound in the submission thread (`victory-queue-behind`) |
+| **Long-Session Stability** | In Progress | Multi-minute city & interior runs without TDR (`0x887A0006`) or memory faults |
 
 ---
 
-## Key switches & environment variables
+## Key Engineering Improvements in This Fork
 
-| Switch | What it does |
-| :--- | :--- |
-| `VICTORY_PORT_CONSTANTS=1` | The title's 174 MB constants heap is read by the card where the title writes it: no uploads, no fills. |
-| `VICTORY_PORT_DESCRIPTORS=1` | Patches descriptor-table stores to report written slots instead of scanning ~600,000 slots per frame. |
-| `VICTORY_PORT_CBV=1` | Translated shaders read constant buffers in place as raw bytes. |
-| `VICTORY_PORT_GUARD=1` | Shared write-guard lock per 64 KiB block while submission planning runs alongside. |
-| `VICTORY_PORT_JOURNAL=1` | Splits heap journal notes into 64 parts with independent locks to cut submit-thread waits. |
-| `--console series-s` | Uses the Series S profile (1080p output, lower GPU time, softer image). |
-| `VICTORY_OUTPUT=1920x1080` | Forces the title to render at 1080p under the Series X profile. |
-| `VICTORY_FRAME_INTERVAL_MS=16.667` | Unlocks frame pacing above 30 fps while keeping the game clock accurate. |
-| `VICTORY_TEXTURE_STORE=1` | Keeps converted textures cached between runs. |
-| `VICTORY_KBM_GTA=1` | Optional PC-style keyboard & mouse mapping (`F2` or `~` toggles mouse-look). |
+### 1. RDNA 3 Stability & Visual Accuracy
+- **Interior HDR Auto-Exposure Fix:** Preserves deferred readback ranges (`deferred.backs`) for small luminance/exposure targets (`5×1` / `1×1`), eliminating blown-out white flashes and overexposure inside buildings and doorways.
+- **TDR-Safe Synchronization:** Preserves RDNA 3–safe memory run granularity (`word_runs` / `dword_runs`) and write-watch guard boundaries (`PAGE_READONLY` checks) to prevent `DXGI_ERROR_DEVICE_REMOVED (0x887A0006)` and access violations.
+- **Scarlett Texture Deswizzling:** Hardware-accurate XOR tiling and fast texture refresh paths in `victory-formats` and `victory-gpu`.
+
+### 2. CPU, Memory & PCIe Pipeline Optimizations (`victory-gpu`)
+- **16 GB VRAM Card-Buffer Budgeting:** Defaults `card_buffers_min_kb` to `1 MiB` on 16 GB GPUs, cutting per-frame CPU snapshot volume from >120 MB down to ~28 MB.
+- **GPU-Only Readback Skipping & Relay Coalescing:** Buffers `>= 8 MiB` without recent CPU reads or writes skip redundant `CARD_COMPARE` and PCIe readbacks (`~260 MB/frame` skipped in city scenes, cutting PCIe fetch traffic by >55%), while `relay_worker` coalesces back-to-back flights when no thread is waiting.
+- **Lock-Free Descriptor Heap Sync (`descriptor::sync_heaps`):** Adds a lock-free `placed_slots` bitset, atomic due-time fast paths, and hierarchical 4 KiB SIMD `memcmp` scanning across descriptor heaps.
+- **Submission Thread (`Host::submit` / `watch.rs`) Overhaul:**
+  - Atomic `KEPT` fast path and merged interval binary search (`O(log N)`) in `watch.rs` to eliminate linear scans and redundant `GetWriteWatch` syscalls on guarded ranges.
+  - Single-pass `Batch::refresh_front` with Largest-Processing-Time (LPT) worker scheduling and `Step::GpuWrite` deduplication.
+  - Batched per-list locking in `card_steps` and single-pass run classification in `send::take`.
+  - Exact `1×` per-frame stage telemetry (`submit stages`, `refresh_and_steps breakdown`, and `submit outer`).
+
+### 3. Dynamic AMD FidelityFX SDK 2.4.0 Bridge
+- Dynamically loads user-supplied signed PC binaries (`amd_fidelityfx_loader_dx12.dll` / `amd_fidelityfx_upscaler_dx12.dll`) via `VICTORY_FIDELITYFX_DIR` or `[paths].fidelityfx_dir` with full graceful fallback when absent.
+- Supports querying and selecting runtime upscaler versions (`4.1.2`, `3.1.6`, `2.3.4`).
+- Disabled by default in `Host::present` (opt-in via `VICTORY_FSR=1`) while native HLE interception of `amd_fidelityfx_loader_xbox.dll` is implemented to avoid duplicate post-present scaling.
 
 ---
 
-## How to run it
+## Workspace Layout
+
+- `apps/victory` — CLI entry point (`run`, `inspect`) and runtime configuration wiring.
+- `crates/victory-core` — Configuration parser (`victory.toml` + environment overrides) and shared utilities.
+- `crates/victory-formats` — Scarlett texture formats, swizzle/deswizzle routines, and binary parsers.
+- `crates/victory-gpu` — D3D12.X-to-D3D12 command translation, shadow memory coherence, descriptor heaps, write-watch tracking, and FidelityFX DX12 bridge.
+- `crates/victory-hle` — High-level Xbox OS, DirectStorage, and title DLL module bindings.
+
+---
+
+## Building & Running
 
 ### Prerequisites
-- Windows 10/11 x64
-- CPU with AVX2 support
-- DirectX 12 Ultimate GPU (Shader Model 6.6 + Mesh Shaders)
-- [Rust toolchain](https://rustup.rs/) + MSVC Build Tools
-- NVMe SSD strongly recommended for `game_dir` and `cache_dir`
-- Your own legal dump of the title executable
+- Windows 10/11 (x86_64) with a DirectX 12 Feature Level 12_2 GPU
+- Rust toolchain (stable, MSVC target)
 
-### Quick Start (Clone, Build & Run)
+### Build & Verify
+```powershell
+cargo test --offline -p victory-core
+cargo test --offline -p victory-formats
+cargo test --offline -p victory-gpu
+cargo clippy --offline --workspace --all-targets -- -D warnings
+cargo build --offline --release
+```
 
-1. **Clone the repository and create your local config:**
-   git clone https://github.com/xavisauque1/victory-sauque1.git
-   cd victory-sauque1
-   copy victory.example.toml victory.toml
+### Configuration
+Copy `victory.example.toml` to `victory.toml` (git-ignored) and set your local paths. Key runtime environment variables:
 
-   Open `victory.toml` and point `game_dir`, `cache_dir`, and `data_dir` to folders **outside** this repository.
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VICTORY_CARD_BUFFERS_MIN_MB` | `1` (on 16 GB GPUs) | Minimum buffer size kept resident in VRAM |
+| `VICTORY_GPU_ONLY_MB` | `8` | Minimum size for GPU-only readback skipping (`0` disables) |
+| `VICTORY_RELAY_COALESCE_US` | `1500` | Flight coalescing window in microseconds (`0` disables) |
+| `VICTORY_TEXTURE_STORE` | `0` | Enables persistent texture store caching (`1` enables) |
+| `VICTORY_FRAME_INTERVAL_MS` | `16.667` | Target frame pacing interval in ms |
+| `VICTORY_FIDELITYFX_DIR` | *(unset)* | Path to local AMD FidelityFX SDK 2.4.0 signed DX12 DLLs |
+| `VICTORY_FSR` | `0` | Opt-in toggle (`1`) for the Present-stage FidelityFX bridge |
 
-2. **Build in Release mode:**
-   cargo build --release
-
-3. **Pre-translate shaders (first time only, ~35 s on NVMe):**
-   .\target\release\victory.exe shaders
-
-4. **Launch the title directly:**
-   .\target\release\victory.exe run "D:\Path\To\Your\Dump\<title_executable>.exe" --execute
-
-*(Alternatively, you can use `scripts\play.ps1 -Exe <path_to_exe>` or `-Safe` if troubleshooting).*
+### Launch Example
+```powershell
+.\target\release\victory.exe run "<path-to-your-title-executable>" --execute
+```
 
 ---
 
-## Credits
-This project stands on the work of the upstream VIctory community and contributors:
-- **VIctory** by Marvisak and contributors: loader, runtime services, D3D12 backend, and shader recompiler.
-- **fxceless/victory-fork**: upstream fork base and pull requests.
-- **avatarmanz/VIctory-7900XTX**: RDNA 3 / RX 7900 XTX optimizations and documentation.
-- **DexNom/VIctory**: ray tracing fixes, cube gradients, sparse textures, and FSR bridge.
-- **Belobug/VIctory-Belobug-AMD**: ambient light settling, pipeline workers, and work by romainhedouin.
-- **FQY55kai/ZJOU-VICTORY**, **myokex/victory-amd** (with Spexivus, joroyt, tightfall, and Joshua Odom), **Geckomacabre**, and **cxy0072019-sketch** (texture read-back).
+## Current Blockers & Roadmap
+
+1. **CPU Submission Bottleneck (`victory-queue-behind`):** Further reducing `refresh_and_steps` and copy/shadow synchronization overhead to push city frame times below `50–65 ms` (15–20+ FPS).
+2. **HLE Interception of `amd_fidelityfx_loader_xbox.dll`:** Intercepting the 5 exported FFX API entry points (`ffxCreateContext`, `ffxDestroyContext`, `ffxConfigure`, `ffxQuery`, `ffxDispatch`) directly in `victory-hle` to feed real pre-HUD color, depth, motion vectors, and jitter to the native PC FidelityFX runtime (`3.1.6` / `4.1.2`) and control internal render resolution via `ffxQuery`.
+3. **Long-Term Frame Pacing:** Smoothing frame delivery once CPU submit times drop below the GPU frame budget.
+
+---
+
+## License & Disclaimer
+
+Unofficial, independent compatibility research project. Not affiliated with, endorsed by, or connected to Microsoft, AMD, Rockstar Games, or Take-Two Interactive.

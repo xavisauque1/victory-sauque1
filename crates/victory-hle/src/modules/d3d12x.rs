@@ -78,6 +78,17 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Configures the optional folder containing AMD FidelityFX SDK 2.x DX12 DLLs
+/// (`amd_fidelityfx_loader_dx12.dll`, `amd_fidelityfx_upscaler_dx12.dll`).
+pub fn use_fidelityfx_dir(dir: Option<std::path::PathBuf>) {
+    #[cfg(windows)]
+    {
+        victory_gpu::fidelityfx::set_dir(dir);
+    }
+    #[cfg(not(windows))]
+    let _ = dir;
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

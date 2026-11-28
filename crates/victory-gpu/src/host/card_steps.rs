@@ -503,14 +503,36 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
-        _ => None,
+/// Batch-extracts [`FillTo`] for every chosen fill step, locking each unique
+/// [`HostList`] at most once instead of per-fill (7,000+ fills/frame in city).
+fn fill_tos(runs: &[&HostList], does: &[Does], steps: &[(usize, usize)], chosen: &[(usize, u32)]) -> Vec<Option<FillTo>> {
+    let mut by_list: HashMap<usize, Vec<(usize, usize)>> = HashMap::default();
+    for (pos, &(i, _)) in chosen.iter().enumerate() {
+        if matches!(does[i], Does::Fill { .. }) {
+            let (list_ptr, step_idx) = steps[i];
+            by_list.entry(list_ptr).or_default().push((step_idx, pos));
+        }
     }
+    let mut out = vec![None; chosen.len()];
+    if by_list.is_empty() {
+        return out;
+    }
+    for list in runs {
+        let key = std::ptr::from_ref::<HostList>(list) as usize;
+        let Some(entries) = by_list.remove(&key) else {
+            continue;
+        };
+        let deferred = list.deferred();
+        for (step_idx, pos) in entries {
+            if let Some(Step::Fill(_, _, _, to)) = deferred.copies.get(step_idx) {
+                out[pos] = to.clone();
+            }
+        }
+        if by_list.is_empty() {
+            break;
+        }
+    }
+    out
 }
 
 /// A step done on the card.
@@ -698,6 +720,7 @@ impl Host {
             }));
             all
         };
+        let mut chosen_fills = fill_tos(runs, &does, &steps, &chosen);
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
@@ -707,7 +730,7 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
         let mut room = HashMap::default();
         let mut end = 0u64;
-        for &(i, level) in &chosen {
+        for (pos, &(i, level)) in chosen.iter().enumerate() {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
                 continue;
             };
@@ -761,7 +784,7 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match chosen_fills[pos].take() {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
