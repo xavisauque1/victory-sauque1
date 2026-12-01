@@ -913,6 +913,15 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 }
 
 impl State {
+    /// Restores host D3D12 command-list state and clears cached host bindings
+    /// after an external library (such as AMD FidelityFX `ffxDispatch`) records
+    /// directly onto the host command list, ensuring subsequent UI/post draws
+    /// inherit valid RTVs/DSV, viewports, scissors, topology, descriptor heaps,
+    /// root signatures, and pipelines.
+    pub(crate) fn invalidate_host_bindings(&mut self, list: &HostList) {
+        self.replay(list);
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         *self = State::default();
         self.pipeline = pipeline as usize;

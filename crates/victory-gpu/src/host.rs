@@ -1556,6 +1556,227 @@ fn record_plane_pass(
     }
 }
 
+/// Fullscreen triangle vertex shader and premultiplied-alpha pixel shader that
+/// composite Xbox `PresentX` plane 1 (UI, menus, map, video overlay) over
+/// plane 0 (3D game backbuffer) onto the swap chain backbuffer.
+const COMPOSITE_VS: &str = r#"
+struct VsOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+VsOut composite_vs(uint i : SV_VertexID) {
+    VsOut o;
+    float2 uv = float2(float((i << 1) & 2), float(i & 2));
+    o.uv = uv;
+    o.pos = float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.0, 1.0);
+    return o;
+}
+"#;
+const COMPOSITE_PS: &str = r#"
+#define RS "DescriptorTable(SRV(t0, numDescriptors = 2), visibility = SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_LINEAR, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, addressW = TEXTURE_ADDRESS_CLAMP, visibility = SHADER_VISIBILITY_PIXEL)"
+Texture2D<float4> baseTex : register(t0);
+Texture2D<float4> overlayTex : register(t1);
+SamplerState linearClamp : register(s0);
+[RootSignature(RS)]
+float4 composite_ps(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    float4 base = baseTex.SampleLevel(linearClamp, uv, 0);
+    float4 ov = overlayTex.SampleLevel(linearClamp, uv, 0);
+    return float4(saturate(ov.rgb + base.rgb * (1.0 - ov.a)), 1.0);
+}
+"#;
+
+/// Pairs of SRVs `(base, overlay)` kept in a ring heap for dual-plane presents.
+const COMPOSITE_PAIRS: u32 = 256;
+
+struct CompositePass {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    made: Mutex<Vec<(i32, Option<PlanePipeline>)>>,
+}
+
+// SAFETY: D3D12 objects are free-threaded.
+unsafe impl Send for CompositePass {}
+// SAFETY: as above.
+unsafe impl Sync for CompositePass {}
+
+fn composite_pass() -> Option<&'static CompositePass> {
+    static PASS: OnceLock<Option<CompositePass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let host = host()?;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        // SAFETY: plain heap creation and descriptor handle queries.
+        unsafe {
+            let views: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: COMPOSITE_PAIRS * 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?;
+            Some(CompositePass {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: host.device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                made: Mutex::default(),
+            })
+        }
+    })
+    .as_ref()
+}
+
+impl CompositePass {
+    fn pipeline(&self, format: DXGI_FORMAT) -> Option<PlanePipeline> {
+        let mut made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == format.0) {
+            return pipeline.clone();
+        }
+        let pipeline = match Self::make(format) {
+            Ok(pipeline) => Some(pipeline),
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    format = format.0,
+                    "no pipeline to composite dual-plane present: falling back to plane 0"
+                );
+                None
+            }
+        };
+        made.push((format.0, pipeline.clone()));
+        pipeline
+    }
+
+    fn make(format: DXGI_FORMAT) -> windows::core::Result<PlanePipeline> {
+        use windows::core::s;
+        let device = &host().ok_or_else(windows::core::Error::empty)?.device;
+        let vs = compile(COMPOSITE_VS, s!("composite_vs"), s!("vs_5_1"))?;
+        let ps = compile(COMPOSITE_PS, s!("composite_ps"), s!("ps_5_1"))?;
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE {
+            pShaderBytecode: bytes.as_ptr().cast(),
+            BytecodeLength: bytes.len(),
+        };
+        let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
+        rtv_formats[0] = format;
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        // SAFETY: root signature is embedded in `ps`; bytecodes live through
+        // `CreateGraphicsPipelineState`.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: code(&vs[..]),
+                PS: code(&ps[..]),
+                BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: false.into(),
+                    ..Default::default()
+                },
+                DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                    DepthEnable: false.into(),
+                    StencilEnable: false.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: rtv_formats,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                ..Default::default()
+            };
+            let pipeline: ID3D12PipelineState = device.CreateGraphicsPipelineState(&desc)?;
+            Ok((root, pipeline))
+        }
+    }
+}
+
+/// Records a fullscreen composite of `overlay` (plane 1) over `base` (plane 0)
+/// into `back` (in `RENDER_TARGET` state). Both source textures must already be
+/// in `PIXEL_SHADER_RESOURCE` state.
+impl CompositePass {
+    fn record(
+        &self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        (root, pipeline): &PlanePipeline,
+        (base, overlay): (&ID3D12Resource, &ID3D12Resource),
+        back: &ID3D12Resource,
+        (width, height): (u32, u32),
+    ) {
+        let srv_desc = |res: &ID3D12Resource| {
+            // SAFETY: live D3D12 texture.
+            let d = unsafe { res.GetDesc() };
+            let fmt = swap_format(d.Format).unwrap_or(d.Format);
+            D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: fmt,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            }
+        };
+        let pair = self.next.fetch_add(1, Ordering::Relaxed) % COMPOSITE_PAIRS;
+        let slot = pair * 2;
+        let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu + (slot * self.step) as usize,
+        };
+        let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: self.cpu + ((slot + 1) * self.step) as usize,
+        };
+        let gpu0 = D3D12_GPU_DESCRIPTOR_HANDLE {
+            ptr: self.gpu + u64::from(slot * self.step),
+        };
+        let view0 = srv_desc(base);
+        let view1 = srv_desc(overlay);
+        let rtv = host.rtv(Some(back), None);
+        // SAFETY: open command list, live resources, valid ring descriptor slots.
+        unsafe {
+            host.device.CreateShaderResourceView(base, Some(&view0), cpu0);
+            host.device.CreateShaderResourceView(overlay, Some(&view1), cpu1);
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetGraphicsRootSignature(root);
+            list.SetPipelineState(pipeline);
+            list.SetGraphicsRootDescriptorTable(0, gpu0);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            list.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: width as f32,
+                Height: height as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            list.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: width as i32,
+                bottom: height as i32,
+            }]);
+            list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4),
+            );
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+    }
+}
+
 /// Records into `list` the copy of a depth texture into its colour twin
 /// (`colour`) or of the twin into the depth texture, both already in their
 /// copy states: whole textures of one size in one format family, which the
@@ -2157,6 +2378,10 @@ static SUBMIT_STAGES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::at
 /// (`front_prep`, `front_run`, `copies_fills`, `gpu_writes`, `host_run`,
 /// `other_flush`), exact 1x microseconds.
 static REFRESH_STAGES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+/// Since the last frame-rate line: internal breakdown of `other_flush`
+/// (`mark_cpu_read`, `batch_flush`, `rest`), exact 1x microseconds.
+static OTHER_FLUSH_STAGES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Since the last frame-rate line: time in [`Host::submit`] outside
 /// [`SUBMIT_STAGES`] (`card_steps`, `late_wait_prep`, `exec_signal`), exact 1x
@@ -2926,7 +3151,7 @@ fn blame_stale(stale: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)]) 
 /// title memory read, took `us`.
 #[cfg(feature = "diagnostics")]
 fn blamed(why: usize, us: u64) {
-    let (named, refused) = std::mem::replace(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()), (None, ""));
+    let (named, refused) = std::mem::take(&mut *BLAMED.lock().unwrap_or_else(|e| e.into_inner()));
     let (key, at) = match (why, named) {
         (WHY_READ | WHY_STALE, Some(named)) => named,
         (WHY_READ, None) => (("a host copy of what a copy done on the card wrote", refused, 0, 0, 0), 0),
@@ -5803,13 +6028,24 @@ impl Host {
         }
         batch.fill();
         stage.next("submit: the last refreshes");
+        let t_flush = std::time::Instant::now();
         batch.flush();
+        batch.other_us[1] += t_flush.elapsed().as_micros() as u64;
         crate::watch::ask_once_end();
         let steps_total_us = t_steps.elapsed().as_micros() as u64;
         SUBMIT_STAGES[2].fetch_add(steps_total_us, Ordering::Relaxed);
         let accounted_us: u64 = batch.stage_us[0..5].iter().sum();
-        batch.stage_us[5] = steps_total_us.saturating_sub(accounted_us);
+        let other_flush_us = steps_total_us.saturating_sub(accounted_us);
+        batch.stage_us[5] = other_flush_us;
         for (slot, us) in REFRESH_STAGES.iter().zip(batch.stage_us) {
+            if us != 0 {
+                slot.fetch_add(us, Ordering::Relaxed);
+            }
+        }
+        let mark_us = batch.other_us[0];
+        let flush_us = batch.other_us[1];
+        let rest_us = other_flush_us.saturating_sub(mark_us.saturating_add(flush_us));
+        for (slot, us) in OTHER_FLUSH_STAGES.iter().zip([mark_us, flush_us, rest_us]) {
             if us != 0 {
                 slot.fetch_add(us, Ordering::Relaxed);
             }
@@ -6527,6 +6763,21 @@ impl HostList {
         }
     }
 
+    /// Transitions a title texture's host copy to `wanted` (clamped to legal
+    /// states for its flags), emitting a barrier on `self.list` if this list
+    /// already tracked it in another state. Returns the live host texture and
+    /// the exact settled D3D12 resource state mask.
+    pub(crate) fn settle_title(
+        &self,
+        resource: crate::object::This,
+        wanted: u32,
+    ) -> Option<(std::sync::Arc<crate::resource::HostTexture>, u32)> {
+        let copy = crate::resource::host_copy(resource)?;
+        let actual = legal_for(copy.flags(), wanted);
+        self.settle(&copy, actual);
+        Some((copy, actual))
+    }
+
     /// Moves host texture `copy` to `wanted` (a host state) in this list,
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
@@ -6768,59 +7019,74 @@ impl HostList {
         // The copies (depth texture, twin, whether into the twin); the
         // sides are then as this list leaves them.
         let mut syncs = Vec::new();
-        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
-        for u in twins.values() {
-            let real = u.twin.behind.load(Ordering::Relaxed);
-            let mut behind = [real & 1 != 0, real & 2 != 0];
-            for side in [0, 1] {
-                if u.needs[side] && behind[side] {
-                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
-                    behind = [false; 2];
+        {
+            let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+            if !twins.is_empty() {
+                for u in twins.values() {
+                    let real = u.twin.behind.load(Ordering::Relaxed);
+                    let mut behind = [real & 1 != 0, real & 2 != 0];
+                    for side in [0, 1] {
+                        if u.needs[side] && behind[side] {
+                            syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                            behind = [false; 2];
+                        }
+                    }
+                    let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
+                    let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
+                    u.twin.behind.store(left, Ordering::Relaxed);
                 }
             }
-            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
-            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
-            u.twin.behind.store(left, Ordering::Relaxed);
         }
-        drop(twins);
+        if states.is_empty() && syncs.is_empty() {
+            return None;
+        }
         // A copy runs with its textures in the copy states: each moves
         // there from its real state, and from there to the state the list
         // starts with (back to its real state if the list does not use it).
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
-        let mut copying = std::collections::HashMap::new();
-        for (depth, twin, colour) in &syncs {
-            let (from, to) = if *colour {
-                (depth, &twin.colour)
-            } else {
-                (&twin.colour, depth)
-            };
-            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
-                let key = std::sync::Arc::as_ptr(texture) as usize;
-                let real = texture.state.load(Ordering::Relaxed);
-                copying.insert(key, state);
-                if real != state {
-                    to_copy.push(transition(
-                        &texture.texture,
-                        host_state(real),
-                        host_state(state),
-                    ));
-                    if !states.contains_key(&key) {
-                        barriers.push(transition(
+        if syncs.is_empty() {
+            for (first, last, copy) in states.values() {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                if real != *first {
+                    barriers.push(transition(&copy.texture, host_state(real), host_state(*first)));
+                }
+            }
+        } else {
+            let mut copying = std::collections::HashMap::with_capacity(syncs.len() * 2);
+            for (depth, twin, colour) in &syncs {
+                let (from, to) = if *colour {
+                    (depth, &twin.colour)
+                } else {
+                    (&twin.colour, depth)
+                };
+                for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                    let key = std::sync::Arc::as_ptr(texture) as usize;
+                    let real = texture.state.load(Ordering::Relaxed);
+                    copying.insert(key, state);
+                    if real != state {
+                        to_copy.push(transition(
                             &texture.texture,
-                            host_state(state),
                             host_state(real),
+                            host_state(state),
                         ));
+                        if !states.contains_key(&key) {
+                            barriers.push(transition(
+                                &texture.texture,
+                                host_state(state),
+                                host_state(real),
+                            ));
+                        }
                     }
                 }
             }
+            barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+                let real = copy.state.swap(*last, Ordering::Relaxed);
+                let real = copying.get(key).copied().unwrap_or(real);
+                (real != *first)
+                    .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+            }));
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
-            let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
-            (real != *first)
-                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
-        }));
         if barriers.is_empty() && syncs.is_empty() {
             return None;
         }
@@ -7426,7 +7692,7 @@ impl HostList {
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
         // frame between 20,000 refreshes: summed here and added once.
-        let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
+        let (mut us, mut bytes, mut mark_ns) = (std::time::Duration::ZERO, 0u64, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
@@ -7454,7 +7720,9 @@ impl HostList {
                     (started, len)
                 }
                 &Step::Fill(dst, src, len, _) => {
+                    let t_mark = std::time::Instant::now();
                     crate::shadow::mark_cpu_read(src, len);
+                    mark_ns += t_mark.elapsed().as_nanos() as u64;
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
@@ -7567,6 +7835,7 @@ impl HostList {
         }
         let copy_us = us.as_micros() as u64;
         batch.stage_us[2] += copy_us;
+        batch.other_us[0] += mark_ns / 1000;
         PREPARING[0].fetch_add(copy_us, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -7819,6 +8088,9 @@ struct Batch {
     /// (`front_prep`, `front_run`, `copies_fills`, `gpu_writes`, `host_run`,
     /// `other_flush`).
     stage_us: [u64; 6],
+    /// Internal microsecond breakdown of `other_flush` (`mark_cpu_read`,
+    /// `batch_flush`).
+    other_us: [u64; 2],
 }
 
 /// Whether the copies that a submission's shaders write are brought up to
@@ -8393,7 +8665,7 @@ impl Batch {
         // from what the submission's asking found, before anything is asked
         // and any thread woken. (Thousands of them, the heap's buffer views
         // once a frame: on the threads, below.)
-        const FEW: usize = 256;
+        const FEW: usize = 64;
         let light = crate::watch::light();
         if light && self.refreshes.len() <= FEW {
             let started = std::time::Instant::now();
@@ -8403,6 +8675,9 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
+        }
+        if self.refreshes.is_empty() {
+            return;
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy (skipped when `ask_once` already holds the journal).
@@ -8421,6 +8696,8 @@ impl Batch {
         if wide_refresh() && self.refreshes.len() >= 4 {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
+            // LPT ordering starts the biggest spans first to avoid tail stalls.
+            self.refreshes.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to - from));
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
             let before = PREPARING[0].load(Ordering::Relaxed);
@@ -8998,6 +9275,7 @@ impl Meter {
         {
             let stages = [0, 1, 2, 3, 4, 5].map(|i| SUBMIT_STAGES[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
             let refresh = [0, 1, 2, 3, 4, 5].map(|i| REFRESH_STAGES[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+            let other = [0, 1, 2].map(|i| OTHER_FLUSH_STAGES[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
             let outer = [0, 1, 2].map(|i| SUBMIT_OUTER[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
             let skipped = crate::shadow::gpu_only_skipped();
             tracing::info!(
@@ -9012,13 +9290,16 @@ impl Meter {
                 skipped[1] as f64 / 1e6 / frames
             );
             tracing::info!(
-                "refresh_and_steps breakdown per frame: front_prep {:.2} ms, front_run {:.2} ms, copies_fills {:.2} ms, gpu_writes {:.2} ms, host_run {:.2} ms, other_flush {:.2} ms | submit outer: card_steps {:.2} ms, late_wait_prep {:.2} ms, exec_signal {:.2} ms",
+                "refresh_and_steps breakdown per frame: front_prep {:.2} ms, front_run {:.2} ms, copies_fills {:.2} ms, gpu_writes {:.2} ms, host_run {:.2} ms, other_flush {:.2} ms (mark_cpu_read {:.2}, batch_flush {:.2}, rest {:.2}) | submit outer: card_steps {:.2} ms, late_wait_prep {:.2} ms, exec_signal {:.2} ms",
                 refresh[0],
                 refresh[1],
                 refresh[2],
                 refresh[3],
                 refresh[4],
                 refresh[5],
+                other[0],
+                other[1],
+                other[2],
                 outer[0],
                 outer[1],
                 outer[2],
@@ -9257,9 +9538,17 @@ impl Meter {
 
 impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
-    /// as frame `frame` (saved if captures are on). `None` if nothing was
-    /// shown; else, in diagnostics builds, whether the frame was black.
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+    /// with an optional `overlay` plane composited on top (plane 1 on dual-plane
+    /// Xbox Series S presents), as frame `frame` (saved if captures are on).
+    /// `None` if nothing was shown; else, in diagnostics builds, whether the
+    /// frame was black.
+    pub(crate) fn present(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        overlay: Option<(&ID3D12Resource, u32)>,
+        frame: u64,
+    ) -> Option<bool> {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let Some(format) = swap_format(desc.Format) else {
@@ -9267,9 +9556,35 @@ impl Host {
             return None;
         };
         let (width, height) = (desc.Width as u32, desc.Height);
-        let want_fsr = crate::fidelityfx::requested();
+        let active_overlay = overlay.and_then(|(ov_tex, ov_state)| {
+            if ov_tex.as_raw() == texture.as_raw() {
+                return None;
+            }
+            // SAFETY: live overlay resource.
+            let ov_desc = unsafe { ov_tex.GetDesc() };
+            swap_format(ov_desc.Format)?;
+            Some((ov_tex, ov_state, ov_desc.Width as u32, ov_desc.Height, ov_desc.Format))
+        });
+        let composite_ready = active_overlay.and_then(|ov| {
+            let pass = composite_pass()?;
+            let pipeline = pass.pipeline(format)?;
+            Some((ov, pass, pipeline))
+        });
+        if let Some(((.., ov_w, ov_h, ov_fmt), _, _)) = &composite_ready {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                tracing::info!(
+                    base = format_args!("{width}x{height} fmt={}", desc.Format.0),
+                    overlay = format_args!("{ov_w}x{ov_h} fmt={}", ov_fmt.0),
+                    "presenting dual planes (3D base + UI/video overlay)"
+                );
+            });
+        }
+        let want_fsr = crate::fidelityfx::requested() && composite_ready.is_none();
         let fsr_target = if want_fsr {
             crate::fidelityfx::target_output_size((width, height))
+        } else if let Some(((.., ov_w, ov_h, _), _, _)) = &composite_ready {
+            (width.max(*ov_w), height.max(*ov_h))
         } else {
             (width, height)
         };
@@ -9312,7 +9627,7 @@ impl Host {
                 }
             }
         }
-        let (out_w, out_h) = if p.fsr.is_some() {
+        let (out_w, out_h) = if p.fsr.is_some() || composite_ready.is_some() {
             fsr_target
         } else {
             (width, height)
@@ -9443,16 +9758,47 @@ impl Host {
                     }
                 }
             }
+            let mut composited = false;
             if !fsr_dispatched {
-                list.ResourceBarrier(&[
-                    transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                    transition(
+                if let Some(((ov_tex, ov_state, ..), pass, pipeline)) = &composite_ready {
+                    let psr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                    let ov_state = D3D12_RESOURCE_STATES(*ov_state as i32);
+                    let mut pre = Vec::with_capacity(3);
+                    if state != psr {
+                        pre.push(transition(texture, state, psr));
+                    }
+                    if ov_state != psr {
+                        pre.push(transition(ov_tex, ov_state, psr));
+                    }
+                    pre.push(transition(
                         &back,
                         D3D12_RESOURCE_STATE_PRESENT,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    ),
-                ]);
-                list.CopyResource(&back, texture);
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    ));
+                    list.ResourceBarrier(&pre);
+                    copy.keep(texture);
+                    copy.keep(*ov_tex);
+                    pass.record(
+                        self,
+                        list,
+                        pipeline,
+                        (texture, ov_tex),
+                        &back,
+                        (p.width, p.height),
+                    );
+                    composited = true;
+                } else {
+                    list.ResourceBarrier(&[
+                        transition(texture, state, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        transition(
+                            &back,
+                            D3D12_RESOURCE_STATE_PRESENT,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                        ),
+                    ]);
+                    copy.keep(texture);
+                    list.CopyResource(&back, texture);
+                }
             }
             #[cfg(feature = "diagnostics")]
             let present_src = if fsr_dispatched {
@@ -9461,13 +9807,29 @@ impl Host {
                 texture
             };
             #[cfg(feature = "diagnostics")]
-            let capture = crate::capture::wanted(frame)
+            let capture = (!composited && crate::capture::wanted(frame))
                 .then(|| crate::capture::read_back(&self.device, list, present_src))
                 .flatten();
             #[cfg(feature = "diagnostics")]
-            let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, present_src) };
+            let probe = if slot.is_some() || composited {
+                None
+            } else {
+                crate::capture::probe(&self.device, list, present_src)
+            };
             #[cfg(feature = "diagnostics")]
-            let watched = crate::popwatch::take(&self.device, list, present_src);
+            let watched = if composited {
+                None
+            } else {
+                crate::popwatch::take(&self.device, list, present_src)
+            };
+            #[cfg(feature = "diagnostics")]
+            if composited {
+                list.ResourceBarrier(&[transition(
+                    &back,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            }
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (p.width, p.height), format);
             #[cfg(not(feature = "diagnostics"))]
@@ -9486,6 +9848,26 @@ impl Host {
                         D3D12_RESOURCE_STATE_PRESENT,
                     ),
                 ]);
+            } else if composited {
+                let Some(((ov_tex, ov_state, ..), _, _)) = &composite_ready else {
+                    unreachable!("composited implies composite_ready");
+                };
+                let psr = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                let ov_state = D3D12_RESOURCE_STATES(*ov_state as i32);
+                let back_before = if cfg!(feature = "diagnostics") {
+                    D3D12_RESOURCE_STATE_COPY_DEST
+                } else {
+                    D3D12_RESOURCE_STATE_RENDER_TARGET
+                };
+                let mut post = Vec::with_capacity(3);
+                if state != psr {
+                    post.push(transition(texture, psr, state));
+                }
+                if ov_state != psr {
+                    post.push(transition(ov_tex, psr, ov_state));
+                }
+                post.push(transition(&back, back_before, D3D12_RESOURCE_STATE_PRESENT));
+                list.ResourceBarrier(&post);
             } else {
                 list.ResourceBarrier(&[
                     transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, state),

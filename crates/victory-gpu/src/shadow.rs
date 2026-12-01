@@ -351,18 +351,135 @@ pub(crate) fn gpu_only_skipped() -> [u64; 2] {
     [0, 1].map(|i| GPU_ONLY_SKIPPED[i].swap(0, Ordering::Relaxed))
 }
 
+/// Lightweight sorted range index of active GPU-only candidate buffers
+/// (`card.is_some() && !window && len >= gpu_only_min_bytes()` and not yet
+/// marked `cpu_read`). Avoids locking `CARDED`, allocating a `Vec<Arc<Shadow>>`,
+/// and upgrading 100+ `Weak` pointers on every `Step::Fill` (~10,000 calls/frame).
+struct GpuOnlyEntry {
+    start: usize,
+    end: usize,
+    /// Prefix maximum of `end` across `0..=i` so binary search + backward walk
+    /// terminates immediately when no earlier interval can reach `src`.
+    max_end: usize,
+    shadow: std::sync::Weak<Shadow>,
+}
+
+static GPU_ONLY_INDEX: std::sync::RwLock<Vec<GpuOnlyEntry>> = std::sync::RwLock::new(Vec::new());
+static GPU_ONLY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Global `[min_start, max_end]` bounding box of [`GPU_ONLY_INDEX`] for a
+/// lock-free fast-path rejection on non-overlapping CPU reads.
+static GPU_ONLY_BOUNDS: [std::sync::atomic::AtomicUsize; 2] = [
+    std::sync::atomic::AtomicUsize::new(usize::MAX),
+    std::sync::atomic::AtomicUsize::new(0),
+];
+
+fn rebuild_gpu_only_entries(entries: &mut [GpuOnlyEntry]) -> usize {
+    entries.sort_unstable_by_key(|e| (e.start, e.end));
+    let mut running_max = 0usize;
+    for entry in entries.iter_mut() {
+        running_max = running_max.max(entry.end);
+        entry.max_end = running_max;
+    }
+    running_max
+}
+
+fn sync_gpu_only_globals(entries: &[GpuOnlyEntry], running_max: usize) {
+    if let Some(first) = entries.first() {
+        GPU_ONLY_BOUNDS[0].store(first.start, Ordering::Release);
+        GPU_ONLY_BOUNDS[1].store(running_max, Ordering::Release);
+        GPU_ONLY_COUNT.store(entries.len(), Ordering::Release);
+    } else {
+        GPU_ONLY_COUNT.store(0, Ordering::Release);
+        GPU_ONLY_BOUNDS[0].store(usize::MAX, Ordering::Release);
+        GPU_ONLY_BOUNDS[1].store(0, Ordering::Release);
+    }
+}
+
+fn gpu_only_index_insert(entries: &mut Vec<GpuOnlyEntry>, shadow: &Arc<Shadow>) -> usize {
+    let start = shadow.start as usize;
+    let end = (shadow.start + shadow.len) as usize;
+    if start >= end {
+        return entries.last().map_or(0, |e| e.max_end);
+    }
+    entries.retain(|e| e.shadow.strong_count() > 0);
+    entries.push(GpuOnlyEntry {
+        start,
+        end,
+        max_end: end,
+        shadow: Arc::downgrade(shadow),
+    });
+    rebuild_gpu_only_entries(entries)
+}
+
+fn gpu_only_index_has_overlap(entries: &[GpuOnlyEntry], src: usize, end: usize) -> bool {
+    let limit = entries.partition_point(|e| e.start < end);
+    let mut i = limit;
+    while i > 0 {
+        i -= 1;
+        let e = &entries[i];
+        if e.max_end <= src {
+            break;
+        }
+        if e.end > src {
+            return true;
+        }
+    }
+    false
+}
+
+fn gpu_only_index_mark_and_remove(entries: &mut Vec<GpuOnlyEntry>, src: usize, end: usize) -> (usize, Option<usize>) {
+    let mut marked = 0usize;
+    let mut changed = false;
+    entries.retain(|e| {
+        let Some(shadow) = e.shadow.upgrade() else {
+            changed = true;
+            return false;
+        };
+        if e.start < end && src < e.end {
+            shadow.cpu_read.store(true, Ordering::Relaxed);
+            marked += 1;
+            changed = true;
+            return false;
+        }
+        !shadow.cpu_read.load(Ordering::Relaxed)
+    });
+    let max_end = changed.then(|| rebuild_gpu_only_entries(entries));
+    (marked, max_end)
+}
+
+fn register_carded(shadow: &Arc<Shadow>) {
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+    let min_bytes = gpu_only_min_bytes();
+    if min_bytes > 0
+        && !shadow.window
+        && shadow.len >= min_bytes
+        && !shadow.cpu_read.load(Ordering::Relaxed)
+    {
+        let mut entries = GPU_ONLY_INDEX.write().unwrap_or_else(|e| e.into_inner());
+        let running_max = gpu_only_index_insert(&mut entries, shadow);
+        sync_gpu_only_globals(&entries, running_max);
+    }
+}
+
 /// Marks any card-resident copy overlapping `[src, src + len)` as CPU-read so
 /// its shader writes are always read back into title memory.
 pub(crate) fn mark_cpu_read(src: usize, len: usize) {
-    if len == 0 || gpu_only_min_bytes() == 0 {
+    if len == 0 || GPU_ONLY_COUNT.load(Ordering::Acquire) == 0 {
         return;
     }
     let end = src.saturating_add(len);
-    for shadow in carded_copies() {
-        let s_start = shadow.start as usize;
-        let s_end = (shadow.start + shadow.len) as usize;
-        if s_start < end && src < s_end {
-            shadow.cpu_read.store(true, Ordering::Relaxed);
+    if end <= GPU_ONLY_BOUNDS[0].load(Ordering::Acquire) || src >= GPU_ONLY_BOUNDS[1].load(Ordering::Acquire) {
+        return;
+    }
+    let hit = {
+        let entries = GPU_ONLY_INDEX.read().unwrap_or_else(|e| e.into_inner());
+        gpu_only_index_has_overlap(&entries, src, end)
+    };
+    if hit {
+        let mut entries = GPU_ONLY_INDEX.write().unwrap_or_else(|e| e.into_inner());
+        let (_, max_end) = gpu_only_index_mark_and_remove(&mut entries, src, end);
+        if let Some(running_max) = max_end {
+            sync_gpu_only_globals(&entries, running_max);
         }
     }
 }
@@ -1527,10 +1644,53 @@ pub(crate) fn wide_back() -> bool {
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Lock-free countdown for a [`wide`] batch: only the last completing thread
+/// touches the mutex/condvar to wake the waiter.
+struct WideDone {
+    left: std::sync::atomic::AtomicUsize,
+    finished: (Mutex<bool>, std::sync::Condvar),
+}
+
+impl WideDone {
+    fn new(count: usize) -> Arc<Self> {
+        Arc::new(Self {
+            left: std::sync::atomic::AtomicUsize::new(count),
+            finished: (Mutex::new(false), std::sync::Condvar::new()),
+        })
+    }
+
+    fn complete(&self) {
+        if self.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut done = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            self.finished.1.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        if self.left.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        spin(|| self.left.load(Ordering::Acquire) == 0);
+        if self.left.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut done = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = self.finished.1.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+struct QueuedJob {
+    job: Job,
+    done: Arc<WideDone>,
+}
+
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    jobs: Mutex<std::collections::VecDeque<QueuedJob>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -1558,9 +1718,17 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many worker threads are kept for [`wide`] (`VICTORY_WIDE_THREADS`,
+/// default `min(7, logical/2)` so 8-core CPUs run 7 workers + 1 caller = 8
+/// physical cores without SMT oversubscription).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 6)
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        if let Some(n) = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+            return n.clamp(1, 15);
+        }
+        std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 7)
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1577,21 +1745,22 @@ fn workers() -> &'static Workers {
                 crate::cores::keep_helper_on_fast_cores("victory-wide");
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
+                    let item = {
                         // A little while awake first: the next work comes
                         // within microseconds more often than not.
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
+                            if let Some(item) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                                break job;
+                                break item;
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
                     let _working = crate::timeline::span("a job for another thread");
-                    job();
+                    (item.job)();
+                    item.done.complete();
                 }
             });
         }
@@ -1601,7 +1770,7 @@ fn workers() -> &'static Workers {
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+fn wide(mut jobs: Vec<Job>) {
     if jobs.len() < 2 {
         for job in jobs {
             job();
@@ -1610,38 +1779,37 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    // Run one job directly on the calling thread without pushing and popping
+    // it through the shared queue.
+    let local = jobs.swap_remove(0);
+    let done = WideDone::new(jobs.len());
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.there.fetch_add(jobs.len(), Ordering::AcqRel);
         for job in jobs {
-            let left = left.clone();
-            workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
+            queue.push_back(QueuedJob {
+                job,
+                done: done.clone(),
+            });
         }
     }
     workers.more.notify_all();
+    local();
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-        match job {
-            Some(job) => {
+        if workers.there.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let item = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        match item {
+            Some(item) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
-                job()
+                (item.job)();
+                item.done.complete();
             }
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
+    done.wait();
 }
 
 /// [`wide`], for the host's own work on host copies (a submission's
@@ -1654,24 +1822,63 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
-    let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let work = Arc::new(work);
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        work(0);
+        return;
+    }
     let threads = (wide_threads() + 1).min(n);
-    let jobs = (0..threads)
-        .map(|_| {
-            let (next, work) = (next.clone(), work.clone());
-            Box::new(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
+    let shared = Arc::new((std::sync::atomic::AtomicUsize::new(0), work));
+    let worker_count = threads - 1;
+    let workers = workers();
+    let _wide = crate::timeline::span("work spread over threads");
+    let done = WideDone::new(worker_count);
+    {
+        let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        workers.there.fetch_add(worker_count, Ordering::AcqRel);
+        for _ in 0..worker_count {
+            let shared = shared.clone();
+            queue.push_back(QueuedJob {
+                job: Box::new(move || {
+                    loop {
+                        let i = shared.0.fetch_add(1, Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        (shared.1)(i);
                     }
-                    work(i);
-                }
-            }) as Job
-        })
-        .collect();
-    wide(jobs);
+                }),
+                done: done.clone(),
+            });
+        }
+    }
+    workers.more.notify_all();
+    loop {
+        let i = shared.0.fetch_add(1, Ordering::Relaxed);
+        if i >= n {
+            break;
+        }
+        (shared.1)(i);
+    }
+    // Help drain any queued work (including nested `wide_each` jobs) before
+    // waiting on remaining workers.
+    while done.left.load(Ordering::Acquire) > 0 {
+        if workers.there.load(Ordering::Acquire) == 0 {
+            break;
+        }
+        let item = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        match item {
+            Some(item) => {
+                workers.there.fetch_sub(1, Ordering::AcqRel);
+                (item.job)();
+                item.done.complete();
+            }
+            None => break,
+        }
+    }
+    done.wait();
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -5189,7 +5396,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         shadow.card = card;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
-            CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+            register_carded(&shadow);
         }
         entry.shadow = Some(shadow);
     }
@@ -5395,7 +5602,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         size: len,
     });
     let shadow = Arc::new(shadow);
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    register_carded(&shadow);
     Some(shadow)
 }
 
@@ -5499,7 +5706,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     shadow.card = card;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
-        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+        register_carded(&shadow);
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
@@ -5640,6 +5847,30 @@ mod window_tests {
         assert!(big.gpu_only_skip_with(start_frame + 60, 8 * MIB));
         big.cpu_read.store(true, std::sync::atomic::Ordering::Relaxed);
         assert!(!big.gpu_only_skip_with(start_frame + 120, 8 * MIB));
+    }
+
+    #[test]
+    fn gpu_only_index_tracks_overlaps_and_unregisters_on_first_read() {
+        const MIB: u64 = 1 << 20;
+        let mut backing = vec![0u8; 64];
+        let a = std::sync::Arc::new(super::Shadow::unbacked(0x1000_0000, backing.as_mut_ptr(), 16 * MIB, true));
+        let b = std::sync::Arc::new(super::Shadow::unbacked(0x3000_0000, backing.as_mut_ptr(), 8 * MIB, true));
+        let mut entries = Vec::new();
+        super::gpu_only_index_insert(&mut entries, &b);
+        super::gpu_only_index_insert(&mut entries, &a);
+        assert_eq!(entries.len(), 2);
+        // Non-overlapping gaps and boundaries must miss without touching cpu_read.
+        assert!(!super::gpu_only_index_has_overlap(&entries, 0x0500_0000, 0x1000_0000));
+        assert!(!super::gpu_only_index_has_overlap(&entries, 0x1000_0000 + (16 * MIB) as usize, 0x3000_0000));
+        assert!(!super::gpu_only_index_has_overlap(&entries, 0x3000_0000 + (8 * MIB) as usize, 0x4000_0000));
+        // Overlapping `a` marks `a` as cpu_read and unregisters it while keeping `b`.
+        assert!(super::gpu_only_index_has_overlap(&entries, 0x1000_1000, 0x1000_2000));
+        assert_eq!(super::gpu_only_index_mark_and_remove(&mut entries, 0x1000_1000, 0x1000_2000).0, 1);
+        assert!(a.cpu_read.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!b.cpu_read.load(std::sync::atomic::Ordering::Relaxed));
+        assert_eq!(entries.len(), 1);
+        assert!(!super::gpu_only_index_has_overlap(&entries, 0x1000_1000, 0x1000_2000));
+        assert!(super::gpu_only_index_has_overlap(&entries, 0x3000_0100, 0x3000_0200));
     }
 
     /// An ask that may take any window takes the longest that holds all of
