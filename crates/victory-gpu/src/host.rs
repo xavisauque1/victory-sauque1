@@ -4340,6 +4340,19 @@ impl Host {
         })
     }
 
+    /// Whether the host D3D12 device is backed by a software adapter (WARP /
+    /// Microsoft Basic Render Driver).
+    #[cfg(test)]
+    pub(crate) fn is_warp(&self) -> bool {
+        let Some(adapter) = self.adapter.as_ref() else {
+            return false;
+        };
+        // SAFETY: live `IDXGIAdapter3` queried for its static description.
+        unsafe { adapter.GetDesc1() }.is_ok_and(|desc| {
+            (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.VendorId == 0x1414
+        })
+    }
+
     /// A new list, open for recording.
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
         #[cfg(feature = "diagnostics")]

@@ -1300,6 +1300,10 @@ mod tests {
             super::super::library::LOADED.load(Ordering::Relaxed) > loaded,
             "the depth-bounds pipeline was compiled again instead of loaded from the library"
         );
+        if host.is_warp() {
+            eprintln!("software adapter (WARP) does not enforce OMSetDepthBounds culling; skipping pixel check");
+            return;
+        }
 
         // Execute two draws against a depth buffer cleared to 0.5:
         // 1) bounds [0.6, 1.0] -> rejected (target stays 0)
